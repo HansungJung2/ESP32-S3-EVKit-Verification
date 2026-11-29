@@ -55,7 +55,26 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 static const struct device *const strip = DEVICE_DT_GET(STRIP_NODE);
 #define STRIP_NUM_PIXELS 1
 static struct led_rgb pixels[STRIP_NUM_PIXELS];
+#define SPI_MON_FREQ_HZ    DT_PROP(STRIP_NODE, spi_max_frequency)
+#define SPI_MON_ONE_FRAME  DT_PROP(STRIP_NODE, spi_one_frame)
+#define SPI_MON_ZERO_FRAME DT_PROP(STRIP_NODE, spi_zero_frame)
+#else
+#define SPI_MON_FREQ_HZ    0
+#define SPI_MON_ONE_FRAME  0
+#define SPI_MON_ZERO_FRAME 0
 #endif
+
+/* Last SPI3 transfer, used by the web waveform viewer */
+struct spi_monitor {
+    uint32_t xfer_count;
+    uint32_t err_count;
+    int last_ret;
+    uint32_t last_ms;
+    uint32_t last_dur_us;
+    uint8_t grb[3];
+};
+static struct spi_monitor s_spi_mon;
+static struct k_spinlock s_spi_mon_lock;
 
 enum led_pattern_mode {
     LED_MODE_OFF = 0,
@@ -77,7 +96,22 @@ static void app_set_led_color(uint8_t r, uint8_t g, uint8_t b)
         pixels[0].r = r;
         pixels[0].g = g;
         pixels[0].b = b;
-        led_strip_update_rgb(strip, pixels, STRIP_NUM_PIXELS);
+        uint32_t t0 = k_cycle_get_32();
+        int ret = led_strip_update_rgb(strip, pixels, STRIP_NUM_PIXELS);
+        uint32_t dur_us = k_cyc_to_us_floor32(k_cycle_get_32() - t0);
+
+        k_spinlock_key_t key = k_spin_lock(&s_spi_mon_lock);
+        s_spi_mon.xfer_count++;
+        if (ret) {
+            s_spi_mon.err_count++;
+        }
+        s_spi_mon.last_ret = ret;
+        s_spi_mon.last_ms = k_uptime_get_32();
+        s_spi_mon.last_dur_us = dur_us;
+        s_spi_mon.grb[0] = g;
+        s_spi_mon.grb[1] = r;
+        s_spi_mon.grb[2] = b;
+        k_spin_unlock(&s_spi_mon_lock, key);
     }
 #endif
 }
@@ -393,6 +427,27 @@ static const char HTTP_DASHBOARD_HTML[] =
     "<button onclick='reboot()' class='btn-danger'>⚡ Reboot</button>"
     "</div></div>"
 
+    "<!-- SPI3 Waveform -->"
+    "<div class='card'>"
+    "<h2>📈 SPI3 통신 파형 (WS2812 LED, MOSI=GPIO48)</h2>"
+    "<div class='info-grid'>"
+    "<div class='info-box'><div class='info-title'>Clock / Mode</div><div class='info-value' id='spi-clk'>--</div></div>"
+    "<div class='info-box'><div class='info-title'>Transfers / Errors</div><div class='info-value' id='spi-cnt'>--</div></div>"
+    "<div class='info-box'><div class='info-title'>Last Transfer</div><div class='info-value' id='spi-last'>--</div></div>"
+    "<div class='info-box'><div class='info-title'>Data (GRB)</div><div class='info-value' id='spi-data'>--</div></div>"
+    "</div>"
+    "<div class='btn-group' style='margin:8px 0;'>"
+    "<button onclick='spiSetZoom(0)'>전체 24bit</button>"
+    "<button onclick='spiSetZoom(1)'>G byte</button>"
+    "<button onclick='spiSetZoom(2)'>R byte</button>"
+    "<button onclick='spiSetZoom(3)'>B byte</button>"
+    "</div>"
+    "<canvas id='spi-canvas' width='640' height='170' style='width:100%;border-radius:8px;border:1px solid #1e293b;'></canvas>"
+    "<div style='font-size:11px;color:#94a3b8;margin-top:6px;'>"
+    "<label><input type='checkbox' id='spi-auto' checked> 0.5초 자동 갱신</label> · "
+    "마지막 송신 데이터로 재구성한 논리 파형입니다(측정값 아님). SCLK는 내부 클럭이며 핀으로 출력되지 않습니다."
+    "</div></div>"
+
     "<!-- 2. 128KB Flash MMAP Storage -->"
     "<div class='card'>"
     "<h2>💾 128KB Flash MMAP 비휘발성 저장소 (Hardware MMU)</h2>"
@@ -481,7 +536,45 @@ static const char HTTP_DASHBOARD_HTML[] =
     "  xhr.onerror = () => { st.innerText='❌ 네트워크 에러!'; };"
     "  xhr.send(f);"
     "}"
-    "fetchMmapInfo(); fetchDump();"
+    "var spiZoom=0;"
+    "function spiSetZoom(z){spiZoom=z;fetchSpi();}"
+    "function fetchSpi(){fetch('/api/spi/status').then(r=>r.json()).then(d=>{"
+    "  var h=function(v){return ('0'+v.toString(16).toUpperCase()).slice(-2);};"
+    "  document.getElementById('spi-clk').innerText=(d.freq_hz/1e6)+' MHz / Mode 1';"
+    "  document.getElementById('spi-cnt').innerText=d.xfer_count+' / '+d.err_count+' (ret '+d.last_ret+')';"
+    "  document.getElementById('spi-last').innerText=d.xfer_count?((d.now_ms-d.last_ms)+' ms 전, '+d.dur_us+' us'):'전송 없음';"
+    "  document.getElementById('spi-data').innerText='G '+h(d.grb[0])+'  R '+h(d.grb[1])+'  B '+h(d.grb[2]);"
+    "  drawSpi(d);"
+    "});}"
+    "function drawSpi(d){"
+    "  var c=document.getElementById('spi-canvas'),x=c.getContext('2d'),W=c.width,H=c.height,L=56;"
+    "  x.fillStyle='#020617';x.fillRect(0,0,W,H);"
+    "  var names=['G','R','B'],b0=spiZoom?(spiZoom-1)*8:0,nb=spiZoom?8:24,tail=spiZoom?0:16;"
+    "  function wsBit(i){return (d.grb[i>>3]>>(7-(i&7)))&1;}"
+    "  var lv=[];"
+    "  for(var k=0;k<nb;k++){var f=wsBit(b0+k)?d.one_frame:d.zero_frame;for(var s=7;s>=0;s--)lv.push((f>>s)&1);}"
+    "  var nd=lv.length;for(var t=0;t<tail;t++)lv.push(0);"
+    "  var N=lv.length,pw=(W-L-8)/N;"
+    "  var ck=[],mo=[];for(var n=0;n<N;n++){ck.push(n<nd?1:0,0);mo.push(lv[n],lv[n]);}"
+    "  function trace(y0,col,a){x.strokeStyle=col;x.lineWidth=1.5;x.beginPath();var st=pw/2;"
+    "    for(var n=0;n<a.length;n++){var yy=a[n]?y0:y0+26,xx=L+n*st;if(n==0)x.moveTo(xx,yy);else x.lineTo(xx,yy);x.lineTo(xx+st,yy);}"
+    "    x.stroke();}"
+    "  x.font='11px monospace';x.textAlign='left';x.fillStyle='#fbbf24';x.fillText('SCLK*',6,52);"
+    "  x.fillStyle='#38bdf8';x.fillText('MOSI',6,98);x.fillText('IO48',6,110);"
+    "  trace(34,'#fbbf24',ck);trace(84,'#38bdf8',mo);"
+    "  x.setLineDash([2,3]);x.strokeStyle='#334155';x.lineWidth=1;"
+    "  for(var k=0;k<=nb;k++){var xx=L+k*8*pw;x.beginPath();x.moveTo(xx,26);x.lineTo(xx,124);x.stroke();}"
+    "  x.setLineDash([]);x.textAlign='center';"
+    "  for(var k=0;k<nb;k++){var i=b0+k,bit=wsBit(i),cx=L+(k*8+4)*pw;"
+    "    x.fillStyle=bit?'#10b981':'#64748b';x.fillText(bit,cx,138);"
+    "    if(spiZoom||k%8==0){x.fillStyle='#cbd5e1';x.fillText(names[i>>3]+(7-(i&7)),cx,152);}}"
+    "  if(tail){x.fillStyle='#64748b';x.fillText('RESET',L+(nd+tail/2)*pw,138);}"
+    "  var us=1e6/d.freq_hz,t0=b0*8*us;x.fillStyle='#94a3b8';"
+    "  x.textAlign='left';x.fillText(t0.toFixed(2)+' us',L,H-4);"
+    "  x.textAlign='right';x.fillText((t0+N*us).toFixed(2)+' us',W-8,H-4);"
+    "}"
+    "setInterval(function(){if(document.getElementById('spi-auto').checked)fetchSpi();},500);"
+    "fetchMmapInfo(); fetchDump(); fetchSpi();"
     "</script></body></html>";
 
 static void http_server_thread_entry(void *p1, void *p2, void *p3)
@@ -550,6 +643,26 @@ static void http_server_thread_entry(void *p1, void *p2, void *p3)
                 s_led_mode = LED_MODE_RAINBOW;
                 const char resp[] = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"mode\":\"rainbow\"}";
                 zsock_send(client_fd, resp, sizeof(resp) - 1, 0);
+            }
+            /* API: SPI3 monitor (waveform viewer) */
+            else if (strstr(rx_buffer, "GET /api/spi/status") != NULL) {
+                struct spi_monitor mon;
+                k_spinlock_key_t key = k_spin_lock(&s_spi_mon_lock);
+                mon = s_spi_mon;
+                k_spin_unlock(&s_spi_mon_lock, key);
+
+                char json[448];
+                snprintf(json, sizeof(json),
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n\r\n"
+                    "{\"bus\":\"SPI3\",\"mosi_gpio\":48,\"freq_hz\":%u,\"one_frame\":%u,\"zero_frame\":%u,"
+                    "\"led_mode\":%d,\"xfer_count\":%u,\"err_count\":%u,\"last_ret\":%d,"
+                    "\"last_ms\":%u,\"now_ms\":%u,\"dur_us\":%u,\"grb\":[%u,%u,%u]}",
+                    (unsigned int)SPI_MON_FREQ_HZ, (unsigned int)SPI_MON_ONE_FRAME,
+                    (unsigned int)SPI_MON_ZERO_FRAME, (int)s_led_mode,
+                    mon.xfer_count, mon.err_count, mon.last_ret,
+                    mon.last_ms, k_uptime_get_32(), mon.last_dur_us,
+                    mon.grb[0], mon.grb[1], mon.grb[2]);
+                zsock_send(client_fd, json, strlen(json), 0);
             }
             /* API: MMAP Info */
             else if (strstr(rx_buffer, "GET /api/mmap/info") != NULL) {
