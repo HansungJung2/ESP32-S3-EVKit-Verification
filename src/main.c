@@ -938,21 +938,31 @@ static int cmd_app_wifi(const struct shell *sh, size_t argc, char **argv)
         return shell_execute_cmd(sh, "wifi scan");
     } else if (strcmp(argv[1], "connect") == 0) {
         if (argc < 3) {
-            shell_print(sh, "Usage: app wifi connect <ssid> [password]");
+            shell_print(sh, "Usage: app wifi connect <ssid> [password] [key_mgmt]");
             return -1;
         }
-        char cmd_buf[192];
+        struct net_if *iface = net_if_get_first_wifi();
+        struct wifi_connect_req_params cnx = { 0 };
+
+        cnx.ssid = (const uint8_t *)argv[2];
+        cnx.ssid_length = strlen(argv[2]);
         if (argc >= 4) {
-            int key_mgmt = 1;
-            if (argc >= 5) {
-                key_mgmt = atoi(argv[4]);
-            }
-            snprintf(cmd_buf, sizeof(cmd_buf), "wifi connect -s \"%s\" -p \"%s\" -k %d", argv[2], argv[3], key_mgmt);
+            cnx.psk = (const uint8_t *)argv[3];
+            cnx.psk_length = strlen(argv[3]);
+            cnx.security = (argc >= 5) ? (enum wifi_security_type)atoi(argv[4]) : WIFI_SECURITY_TYPE_PSK;
         } else {
-            snprintf(cmd_buf, sizeof(cmd_buf), "wifi connect -s \"%s\" -k 0", argv[2]);
+            cnx.security = WIFI_SECURITY_TYPE_NONE;
         }
-        shell_print(sh, "[Wi-Fi] Connecting to '%s'...", argv[2]);
-        return shell_execute_cmd(sh, cmd_buf);
+        cnx.channel = WIFI_CHANNEL_ANY;
+        cnx.timeout = SYS_FOREVER_MS;
+
+        shell_print(sh, "[Wi-Fi] Connecting to '%s' (Sec: %d)...", argv[2], cnx.security);
+        int ret = net_mgmt(NET_REQUEST_WIFI_CONNECT, iface, &cnx, sizeof(cnx));
+        if (ret) {
+            shell_error(sh, "[Wi-Fi] Connection request failed: %d", ret);
+            return -1;
+        }
+        return 0;
     } else if (strcmp(argv[1], "status") == 0) {
         return shell_execute_cmd(sh, "wifi status");
     } else if (strcmp(argv[1], "disconnect") == 0) {
