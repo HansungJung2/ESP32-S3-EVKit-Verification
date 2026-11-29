@@ -64,7 +64,8 @@ static struct led_rgb pixels[STRIP_NUM_PIXELS];
 #define SPI_MON_ZERO_FRAME 0
 #endif
 
-/* Last SPI3 transfer, used by the web waveform viewer */
+
+/* SPI3 transfer monitor, used by the web waveform viewer */
 struct spi_monitor {
     uint32_t xfer_count;
     uint32_t err_count;
@@ -73,8 +74,21 @@ struct spi_monitor {
     uint32_t last_dur_us;
     uint8_t grb[3];
 };
+
+struct spi_xfer_rec {
+    uint32_t seq;
+    uint32_t t_ms;
+    uint16_t dur_us;
+    int16_t ret;
+    uint8_t grb[3];
+};
+
+#define SPI_HIST_LEN   96
+#define SPI_STREAM_MAX 64
+
 static struct spi_monitor s_spi_mon;
 static struct k_spinlock s_spi_mon_lock;
+static struct spi_xfer_rec s_spi_hist[SPI_HIST_LEN];
 
 enum led_pattern_mode {
     LED_MODE_OFF = 0,
@@ -111,6 +125,13 @@ static void app_set_led_color(uint8_t r, uint8_t g, uint8_t b)
         s_spi_mon.grb[0] = g;
         s_spi_mon.grb[1] = r;
         s_spi_mon.grb[2] = b;
+
+        struct spi_xfer_rec *rec = &s_spi_hist[(s_spi_mon.xfer_count - 1) % SPI_HIST_LEN];
+        rec->seq = s_spi_mon.xfer_count;
+        rec->t_ms = s_spi_mon.last_ms;
+        rec->dur_us = (uint16_t)MIN(dur_us, UINT16_MAX);
+        rec->ret = (int16_t)ret;
+        memcpy(rec->grb, s_spi_mon.grb, sizeof(rec->grb));
         k_spin_unlock(&s_spi_mon_lock, key);
     }
 #endif
@@ -436,6 +457,13 @@ static const char HTTP_DASHBOARD_HTML[] =
     "<div class='info-box'><div class='info-title'>Last Transfer</div><div class='info-value' id='spi-last'>--</div></div>"
     "<div class='info-box'><div class='info-title'>Data (GRB)</div><div class='info-value' id='spi-data'>--</div></div>"
     "</div>"
+    "<div style='display:flex;justify-content:space-between;align-items:center;font-size:11px;color:#94a3b8;margin:10px 0 4px;'>"
+    "<span>실시간 전송 타임라인 (200ms 스트리밍)</span>"
+    "<select id='spi-win' style='background:#0f172a;color:#f8fafc;border:1px solid #475569;border-radius:4px;padding:2px 6px;'>"
+    "<option value='2000'>2초</option><option value='5000' selected>5초</option><option value='10000'>10초</option></select>"
+    "</div>"
+    "<canvas id='spi-live' width='640' height='190' style='width:100%;border-radius:8px;border:1px solid #1e293b;'></canvas>"
+    "<div style='font-size:11px;color:#94a3b8;margin:10px 0 0;'>최근 전송 비트 파형</div>"
     "<div class='btn-group' style='margin:8px 0;'>"
     "<button onclick='spiSetZoom(0)'>전체 24bit</button>"
     "<button onclick='spiSetZoom(1)'>G byte</button>"
@@ -444,8 +472,8 @@ static const char HTTP_DASHBOARD_HTML[] =
     "</div>"
     "<canvas id='spi-canvas' width='640' height='170' style='width:100%;border-radius:8px;border:1px solid #1e293b;'></canvas>"
     "<div style='font-size:11px;color:#94a3b8;margin-top:6px;'>"
-    "<label><input type='checkbox' id='spi-auto' checked> 0.5초 자동 갱신</label> · "
-    "마지막 송신 데이터로 재구성한 논리 파형입니다(측정값 아님). SCLK는 내부 클럭이며 핀으로 출력되지 않습니다."
+    "<label><input type='checkbox' id='spi-auto' checked> 실시간 갱신 (0.2초)</label> · "
+    "송신 데이터로 재구성한 논리 파형입니다(핀 측정값 아님). SCLK는 내부 클럭이며 핀으로 출력되지 않습니다."
     "</div></div>"
 
     "<!-- 2. 128KB Flash MMAP Storage -->"
@@ -536,16 +564,51 @@ static const char HTTP_DASHBOARD_HTML[] =
     "  xhr.onerror = () => { st.innerText='❌ 네트워크 에러!'; };"
     "  xhr.send(f);"
     "}"
-    "var spiZoom=0;"
-    "function spiSetZoom(z){spiZoom=z;fetchSpi();}"
-    "function fetchSpi(){fetch('/api/spi/status').then(r=>r.json()).then(d=>{"
+    "var spiZoom=0,spiSeq=0,spiRecs=[],spiLast=null,spiNow=0,spiSync=0,spiBusy=false;"
+    "function spiSetZoom(z){spiZoom=z;if(spiLast)drawSpi(spiLast);}"
+    "function fetchSpi(){if(spiBusy)return;spiBusy=true;"
+    "fetch('/api/spi/stream?since='+spiSeq).then(r=>r.json()).then(d=>{"
+    "  spiBusy=false;"
+    "  if(d.xfer_count<spiSeq)spiRecs=[];"
+    "  spiSeq=d.recs.length?d.recs[d.recs.length-1][0]:d.xfer_count;spiNow=d.now_ms;spiSync=performance.now();"
+    "  d.recs.forEach(function(a){spiRecs.push({t:a[1],dur:a[2],ret:a[3],grb:[a[4],a[5],a[6]]});});"
+    "  while(spiRecs.length&&spiRecs[0].t<d.now_ms-11000)spiRecs.shift();"
     "  var h=function(v){return ('0'+v.toString(16).toUpperCase()).slice(-2);};"
     "  document.getElementById('spi-clk').innerText=(d.freq_hz/1e6)+' MHz / Mode 1';"
-    "  document.getElementById('spi-cnt').innerText=d.xfer_count+' / '+d.err_count+' (ret '+d.last_ret+')';"
+    "  var rate=spiRecs.filter(function(r){return r.t>d.now_ms-1000;}).length;"
+    "  document.getElementById('spi-cnt').innerText=d.xfer_count+' / '+d.err_count+' (' +rate+'/s)';"
     "  document.getElementById('spi-last').innerText=d.xfer_count?((d.now_ms-d.last_ms)+' ms 전, '+d.dur_us+' us'):'전송 없음';"
     "  document.getElementById('spi-data').innerText='G '+h(d.grb[0])+'  R '+h(d.grb[1])+'  B '+h(d.grb[2]);"
-    "  drawSpi(d);"
-    "});}"
+    "  spiLast=d;drawSpi(d);"
+    "}).catch(function(){spiBusy=false;});}"
+    "function drawLive(){"
+    "  requestAnimationFrame(drawLive);"
+    "  if(!spiSync||!document.getElementById('spi-auto').checked)return;"
+    "  var c=document.getElementById('spi-live'),x=c.getContext('2d'),W=c.width,H=c.height,L=56,R=W-8;"
+    "  var win=+document.getElementById('spi-win').value,now=spiNow+Math.min(performance.now()-spiSync,1000);"
+    "  function px(t){return L+(R-L)*(1-(now-t)/win);}"
+    "  x.fillStyle='#020617';x.fillRect(0,0,W,H);"
+    "  var step=win<=2000?250:(win<=5000?500:1000);"
+    "  x.strokeStyle='#1e293b';x.lineWidth=1;x.font='10px monospace';x.fillStyle='#64748b';x.textAlign='center';"
+    "  for(var g=Math.ceil((now-win)/step)*step;g<=now;g+=step){var gx=px(g);"
+    "    x.beginPath();x.moveTo(gx,6);x.lineTo(gx,H-14);x.stroke();x.fillText('-'+((now-g)/1000).toFixed(2)+'s',gx,H-3);}"
+    "  x.textAlign='left';x.font='11px monospace';"
+    "  x.fillStyle='#38bdf8';x.fillText('MOSI',6,30);x.fillStyle='#94a3b8';x.fillText('LED',6,60);"
+    "  x.fillStyle='#ef4444';x.fillText('R',6,100);x.fillStyle='#22c55e';x.fillText('G',18,100);x.fillStyle='#3b82f6';x.fillText('B',30,100);"
+    "  var vis=spiRecs.filter(function(r){return r.t>=now-win-200;});"
+    "  for(var i=0;i<vis.length;i++){var a=Math.max(px(vis[i].t),L),b=i+1<vis.length?px(vis[i+1].t):px(now);"
+    "    if(b<=L)continue;var q=vis[i].grb;x.fillStyle='rgb('+q[1]+','+q[0]+','+q[2]+')';x.fillRect(a,50,Math.min(b,R)-a,14);}"
+    "  x.strokeStyle='#38bdf8';x.lineWidth=1.5;x.beginPath();x.moveTo(L,36);"
+    "  vis.forEach(function(r){var a=px(r.t);if(a<L)return;x.lineTo(a,36);x.lineTo(a,18);x.lineTo(a+2,18);x.lineTo(a+2,36);});"
+    "  x.lineTo(R,36);x.stroke();"
+    "  vis.forEach(function(r){if(r.ret){var a=px(r.t);x.fillStyle='#ef4444';x.fillRect(a-1,14,4,4);}});"
+    "  var top=74,bot=H-20;"
+    "  [[1,'#ef4444'],[0,'#22c55e'],[2,'#3b82f6']].forEach(function(ch){"
+    "    x.strokeStyle=ch[1];x.lineWidth=1.5;x.beginPath();var started=false,py=0;"
+    "    vis.forEach(function(r){var a=Math.max(px(r.t),L),yy=bot-(bot-top)*r.grb[ch[0]]/255;"
+    "      if(!started){x.moveTo(a,yy);started=true;}else{x.lineTo(a,py);x.lineTo(a,yy);}py=yy;});"
+    "    if(started){x.lineTo(R,py);x.stroke();}});"
+    "}"
     "function drawSpi(d){"
     "  var c=document.getElementById('spi-canvas'),x=c.getContext('2d'),W=c.width,H=c.height,L=56;"
     "  x.fillStyle='#020617';x.fillRect(0,0,W,H);"
@@ -573,9 +636,28 @@ static const char HTTP_DASHBOARD_HTML[] =
     "  x.textAlign='left';x.fillText(t0.toFixed(2)+' us',L,H-4);"
     "  x.textAlign='right';x.fillText((t0+N*us).toFixed(2)+' us',W-8,H-4);"
     "}"
-    "setInterval(function(){if(document.getElementById('spi-auto').checked)fetchSpi();},500);"
+    "setInterval(function(){if(document.getElementById('spi-auto').checked)fetchSpi();},200);"
+    "requestAnimationFrame(drawLive);"
     "fetchMmapInfo(); fetchDump(); fetchSpi();"
     "</script></body></html>";
+
+/* Shared by HTTP handlers (single server thread) */
+static char s_http_buf[2048];
+
+static void http_send_all(int fd, const char *p, size_t len)
+{
+    while (len > 0) {
+        int sent = zsock_send(fd, p, MIN(len, 1024), 0);
+        if (sent > 0) {
+            p += sent;
+            len -= sent;
+        } else if (errno == EAGAIN || errno == ENOBUFS) {
+            k_msleep(10);
+        } else {
+            break;
+        }
+    }
+}
 
 static void http_server_thread_entry(void *p1, void *p2, void *p3)
 {
@@ -644,6 +726,50 @@ static void http_server_thread_entry(void *p1, void *p2, void *p3)
                 const char resp[] = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"mode\":\"rainbow\"}";
                 zsock_send(client_fd, resp, sizeof(resp) - 1, 0);
             }
+            /* API: SPI3 transfer history stream (records newer than ?since=<seq>) */
+            else if (strstr(rx_buffer, "GET /api/spi/stream") != NULL) {
+                char *q = strstr(rx_buffer, "since=");
+                uint32_t since = q ? (uint32_t)strtoul(q + 6, NULL, 10) : 0;
+                struct spi_monitor mon;
+                k_spinlock_key_t key = k_spin_lock(&s_spi_mon_lock);
+                mon = s_spi_mon;
+                k_spin_unlock(&s_spi_mon_lock, key);
+
+                if (since > mon.xfer_count) {
+                    since = 0;
+                }
+                uint32_t first = since + 1;
+                if (mon.xfer_count - since > SPI_STREAM_MAX) {
+                    first = mon.xfer_count - SPI_STREAM_MAX + 1;
+                }
+
+                size_t cap = sizeof(s_http_buf);
+                int n = snprintf(s_http_buf, cap,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+                    "{\"freq_hz\":%u,\"one_frame\":%u,\"zero_frame\":%u,\"led_mode\":%d,"
+                    "\"xfer_count\":%u,\"err_count\":%u,\"last_ret\":%d,\"last_ms\":%u,\"now_ms\":%u,"
+                    "\"dur_us\":%u,\"grb\":[%u,%u,%u],\"recs\":[",
+                    (unsigned int)SPI_MON_FREQ_HZ, (unsigned int)SPI_MON_ONE_FRAME,
+                    (unsigned int)SPI_MON_ZERO_FRAME, (int)s_led_mode,
+                    mon.xfer_count, mon.err_count, mon.last_ret, mon.last_ms,
+                    k_uptime_get_32(), mon.last_dur_us, mon.grb[0], mon.grb[1], mon.grb[2]);
+                bool first_rec = true;
+                for (uint32_t seq = first; seq <= mon.xfer_count && n < (int)cap - 80; seq++) {
+                    struct spi_xfer_rec rec;
+                    key = k_spin_lock(&s_spi_mon_lock);
+                    rec = s_spi_hist[(seq - 1) % SPI_HIST_LEN];
+                    k_spin_unlock(&s_spi_mon_lock, key);
+                    if (rec.seq != seq) {
+                        continue;
+                    }
+                    n += snprintf(s_http_buf + n, cap - n, "%s[%u,%u,%u,%d,%u,%u,%u]",
+                                  first_rec ? "" : ",", rec.seq, rec.t_ms, rec.dur_us, rec.ret,
+                                  rec.grb[0], rec.grb[1], rec.grb[2]);
+                    first_rec = false;
+                }
+                n += snprintf(s_http_buf + n, cap - n, "]}");
+                http_send_all(client_fd, s_http_buf, n);
+            }
             /* API: SPI3 monitor (waveform viewer) */
             else if (strstr(rx_buffer, "GET /api/spi/status") != NULL) {
                 struct spi_monitor mon;
@@ -699,8 +825,8 @@ static void http_server_thread_entry(void *p1, void *p2, void *p3)
             }
             /* API: MMAP Hex Dump */
             else if (strstr(rx_buffer, "GET /api/mmap/dump") != NULL) {
-                static char dump_buf[2048];
-                mmap_storage_hex_dump(0, 512, dump_buf, sizeof(dump_buf));
+                char *dump_buf = s_http_buf;
+                mmap_storage_hex_dump(0, 512, dump_buf, sizeof(s_http_buf));
                 char hdr[128];
                 int hlen = snprintf(hdr, sizeof(hdr),
                     "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\n\r\n",
