@@ -19,6 +19,8 @@
 #include <zephyr/sys/reboot.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/drivers/led_strip.h>
+#include <zephyr/drivers/i2c.h>
+#include <zephyr/drivers/eeprom.h>
 #include <zephyr/shell/shell.h>
 #include <zephyr/debug/thread_analyzer.h>
 #include <zephyr/logging/log.h>
@@ -1211,10 +1213,139 @@ static int cmd_app_wifi(const struct shell *sh, size_t argc, char **argv)
     return -1;
 }
 
+static int cmd_app_eeprom(const struct shell *sh, size_t argc, char **argv)
+{
+    if (argc < 2) {
+        shell_print(sh, "Usage: app eeprom <info | scan | test [offset] | write <offset> <text> | read <offset> [len]>");
+        return -1;
+    }
+
+    const struct device *i2c_dev = DEVICE_DT_GET(DT_NODELABEL(i2c0));
+    const struct device *eeprom_dev = DEVICE_DT_GET(DT_NODELABEL(eeprom0));
+
+    if (strcmp(argv[1], "scan") == 0) {
+        if (!device_is_ready(i2c_dev)) {
+            shell_error(sh, "[I2C] i2c0 device not ready!");
+            return -ENODEV;
+        }
+        shell_print(sh, "[I2C0] Scanning (SDA=GPIO1, SCL=GPIO2)...");
+        int found = 0;
+        for (uint8_t addr = 0x03; addr <= 0x77; addr++) {
+            struct i2c_msg msgs[1];
+            uint8_t dst = 0;
+            msgs[0].buf = &dst;
+            msgs[0].len = 0U;
+            msgs[0].flags = I2C_MSG_WRITE | I2C_MSG_STOP;
+            if (i2c_transfer(i2c_dev, &msgs[0], 1, addr) == 0) {
+                shell_print(sh, "  -> Found I2C device at 0x%02X", addr);
+                found++;
+            }
+        }
+        if (found == 0) {
+            shell_warn(sh, "  No I2C devices found! Check VCC(3.3V), GND, SDA(GPIO1), SCL(GPIO2).");
+        } else {
+            shell_print(sh, "[I2C0] Scan complete (%d device(s) found).", found);
+        }
+        return 0;
+    }
+
+    if (!device_is_ready(eeprom_dev)) {
+        shell_error(sh, "[EEPROM] AT24C256 (0x50) device not ready!");
+        return -ENODEV;
+    }
+
+    if (strcmp(argv[1], "info") == 0) {
+        size_t sz = eeprom_get_size(eeprom_dev);
+        shell_print(sh, "================ AT24C256 I2C EEPROM ================");
+        shell_print(sh, "  Device Name  : %s (Ready)", eeprom_dev->name);
+        shell_print(sh, "  I2C Bus      : %s (SDA=GPIO1, SCL=GPIO2)", i2c_dev->name);
+        shell_print(sh, "  I2C Address  : 0x50 (16-bit addressing, 64B page)");
+        shell_print(sh, "  Total Size   : %zu bytes (%zu KB)", sz, sz / 1024);
+        shell_print(sh, "=====================================================");
+        return 0;
+    } else if (strcmp(argv[1], "test") == 0) {
+        off_t offset = (argc >= 3) ? (off_t)strtoul(argv[2], NULL, 0) : 0;
+        const char test_str[] = "AT24C256_ZEPHYR_OK_2026";
+        char read_buf[sizeof(test_str)] = { 0 };
+
+        shell_print(sh, "[EEPROM] Writing '%s' (%zu bytes) at offset 0x%04lX...",
+                    test_str, sizeof(test_str), (unsigned long)offset);
+        int err = eeprom_write(eeprom_dev, offset, test_str, sizeof(test_str));
+        if (err) {
+            shell_error(sh, "[EEPROM] Write failed (err %d)", err);
+            return err;
+        }
+
+        err = eeprom_read(eeprom_dev, offset, read_buf, sizeof(read_buf));
+        if (err) {
+            shell_error(sh, "[EEPROM] Read failed (err %d)", err);
+            return err;
+        }
+
+        if (memcmp(test_str, read_buf, sizeof(test_str)) == 0) {
+            shell_print(sh, "[OK] Readback matched: '%s'", read_buf);
+            return 0;
+        } else {
+            shell_error(sh, "[FAIL] Readback mismatch!");
+            shell_hexdump(sh, (const uint8_t *)read_buf, sizeof(read_buf));
+            return -EIO;
+        }
+    } else if (strcmp(argv[1], "write") == 0) {
+        if (argc < 4) {
+            shell_print(sh, "Usage: app eeprom write <offset> <text>");
+            return -1;
+        }
+        off_t offset = (off_t)strtoul(argv[2], NULL, 0);
+        char write_buf[128] = { 0 };
+        size_t pos = 0;
+        for (size_t i = 3; i < argc && pos < sizeof(write_buf) - 1; i++) {
+            if (i > 3 && pos < sizeof(write_buf) - 1) {
+                write_buf[pos++] = ' ';
+            }
+            size_t alen = strlen(argv[i]);
+            size_t copy = MIN(alen, sizeof(write_buf) - 1 - pos);
+            memcpy(&write_buf[pos], argv[i], copy);
+            pos += copy;
+        }
+        write_buf[pos++] = '\0';
+
+        int err = eeprom_write(eeprom_dev, offset, write_buf, pos);
+        if (err) {
+            shell_error(sh, "[EEPROM] Write failed at 0x%04lX (err %d)", (unsigned long)offset, err);
+            return err;
+        }
+        shell_print(sh, "[OK] Wrote %zu bytes at 0x%04lX: '%s'", pos, (unsigned long)offset, write_buf);
+        return 0;
+    } else if (strcmp(argv[1], "read") == 0) {
+        if (argc < 3) {
+            shell_print(sh, "Usage: app eeprom read <offset> [len]");
+            return -1;
+        }
+        off_t offset = (off_t)strtoul(argv[2], NULL, 0);
+        size_t len = (argc >= 4) ? (size_t)strtoul(argv[3], NULL, 0) : 32;
+        if (len == 0 || len > 256) {
+            len = 256;
+        }
+        uint8_t buf[256];
+        int err = eeprom_read(eeprom_dev, offset, buf, len);
+        if (err) {
+            shell_error(sh, "[EEPROM] Read failed at 0x%04lX (err %d)", (unsigned long)offset, err);
+            return err;
+        }
+        shell_print(sh, "[EEPROM] Read %zu bytes from 0x%04lX:", len, (unsigned long)offset);
+        shell_hexdump(sh, buf, len);
+        return 0;
+    }
+
+    shell_error(sh, "Unknown eeprom subcommand '%s'", argv[1]);
+    return -1;
+}
+
 SHELL_STATIC_SUBCMD_SET_CREATE(sub_app,
     SHELL_CMD(sysinfo, NULL, "Show ESP32-S3 Zephyr system info", cmd_sysinfo),
     SHELL_CMD(wifi,    NULL, "Wi-Fi control (app wifi connect <ssid> [pass] | scan)", cmd_app_wifi),
     SHELL_CMD(mmap,    NULL, "MMAP storage (app mmap info|memo|dump)", cmd_mmap),
+    SHELL_CMD(eeprom,  NULL, "AT24C256 I2C EEPROM (app eeprom info|scan|test|write|read)", cmd_app_eeprom),
     SHELL_CMD(led,     NULL, "Set WS2812 LED color (app led <r> <g> <b>)", cmd_led),
     SHELL_CMD(rgb,     NULL, "Set LED mode (app rgb <rainbow|pulse|off>)", cmd_rgb),
     SHELL_CMD(ota,     NULL, "Show MCUboot OTA flash layout", cmd_ota),

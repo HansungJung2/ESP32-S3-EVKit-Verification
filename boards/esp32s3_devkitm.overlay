@@ -8,6 +8,7 @@
 / {
 	aliases {
 		led-strip = &led_strip;
+		eeprom-0 = &eeprom0;
 	};
 };
 
@@ -43,4 +44,18 @@
 
 &flash0 {
 	reg = <0x0 DT_SIZE_M(16)>;
+};
+
+&i2c0 {
+	status = "okay";
+	clock-frequency = <I2C_BITRATE_STANDARD>;
+
+	eeprom0: eeprom@50 {
+		compatible = "atmel,at24";
+		reg = <0x50>;
+		size = <DT_SIZE_K(32)>;
+		pagesize = <64>;
+		address-width = <16>;
+		timeout = <5>;
+	};
 };
