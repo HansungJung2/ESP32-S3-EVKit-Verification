@@ -50,9 +50,10 @@ Zephyr의 `esp32s3_devkitm` 기본 핀맵(`esp32s3_devkitm-pinctrl.dtsi`)에 정
   ```ini
   # 8. I2C & AT24C256 EEPROM
   CONFIG_I2C=y
+  CONFIG_I2C_LOG_LEVEL_OFF=y
   CONFIG_EEPROM=y
   ```
-  *(참고: `DT_HAS_ATMEL_AT24_ENABLED`가 활성화되면 `CONFIG_EEPROM_AT24`는 기본값 `y`로 자동 선택됩니다.)*
+  *(참고: `DT_HAS_ATMEL_AT24_ENABLED`가 활성화되면 `CONFIG_EEPROM_AT24`는 기본값 `y`로 자동 선택됩니다. 또한 `scan` 및 쓰기 ACK 폴링 시 발생하는 NACK마다 `<err> i2c_esp32: I2C transfer error: -14` 로그가 콘솔에 출력되는 것을 방지하기 위해 `CONFIG_I2C_LOG_LEVEL_OFF=y`를 설정했습니다.)*
 - **DRAM 세그먼트 크기 튜닝**:
   - 초기 빌드 시 기본 `I2C_SHELL` / `EEPROM_SHELL` 포함 상태에서 `dram0_0_seg`가 2,504 bytes 초과(overflow) 발생
   - 불필요한 기본 쉘 옵션 대신 커스텀 `app eeprom` CLI를 사용하고, `CONFIG_COMMON_LIBC_MALLOC_ARENA_SIZE`를 `28672` → `20480`으로 조정하여 DRAM 사용량 `98.19%` (314,712 B / 313 KB)로 안정화

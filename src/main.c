@@ -1228,22 +1228,44 @@ static int cmd_app_eeprom(const struct shell *sh, size_t argc, char **argv)
             shell_error(sh, "[I2C] i2c0 device not ready!");
             return -ENODEV;
         }
-        shell_print(sh, "[I2C0] Scanning (SDA=GPIO1, SCL=GPIO2)...");
+        shell_print(sh, "[I2C0] Scanning 0x03..0x77 (SDA=GPIO1, SCL=GPIO2)...");
         int found = 0;
+        uint8_t found_addrs[16];
+        char line_buf[128];
+        int lpos = 0;
+        int col = 0;
+
         for (uint8_t addr = 0x03; addr <= 0x77; addr++) {
             struct i2c_msg msgs[1];
             uint8_t dst = 0;
             msgs[0].buf = &dst;
             msgs[0].len = 0U;
             msgs[0].flags = I2C_MSG_WRITE | I2C_MSG_STOP;
-            if (i2c_transfer(i2c_dev, &msgs[0], 1, addr) == 0) {
-                shell_print(sh, "  -> Found I2C device at 0x%02X", addr);
+            int ret = i2c_transfer(i2c_dev, &msgs[0], 1, addr);
+            if (ret == 0) {
+                if (found < (int)ARRAY_SIZE(found_addrs)) {
+                    found_addrs[found] = addr;
+                }
                 found++;
+                lpos += snprintf(&line_buf[lpos], sizeof(line_buf) - lpos,
+                                 "%s0x%02X: OK ", (col == 0) ? "  " : "| ", addr);
+            } else {
+                lpos += snprintf(&line_buf[lpos], sizeof(line_buf) - lpos,
+                                 "%s0x%02X:%3d ", (col == 0) ? "  " : "| ", addr, ret);
+            }
+            col++;
+            if (col == 8 || addr == 0x77) {
+                shell_print(sh, "%s", line_buf);
+                lpos = 0;
+                col = 0;
             }
         }
         if (found == 0) {
             shell_warn(sh, "  No I2C devices found! Check VCC(3.3V), GND, SDA(GPIO1), SCL(GPIO2).");
         } else {
+            for (int i = 0; i < found && i < (int)ARRAY_SIZE(found_addrs); i++) {
+                shell_print(sh, "  -> Found I2C device at 0x%02X", found_addrs[i]);
+            }
             shell_print(sh, "[I2C0] Scan complete (%d device(s) found).", found);
         }
         return 0;
